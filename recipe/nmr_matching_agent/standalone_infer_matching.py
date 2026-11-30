@@ -41,7 +41,14 @@ from recipe.nmr_matching_agent.evidence_reconstruction import (  # noqa: E402
     EvidenceReconstructionError,
     reconstruct_model_final_turn,
 )
-from recipe.nmr_matching_agent.prompt import build_system_prompt  # noqa: E402
+from recipe.nmr_matching_agent.prompt import (  # noqa: E402
+    A0_PROFILE_ID,
+    A0_TOOL_NAMES,
+    A0_V61_SYSTEM_PROMPT,
+    a0_openai_schemas_by_name,
+    a0_openai_tool_list,
+    build_system_prompt,
+)
 from recipe.nmr_matching_agent.task_input import (  # noqa: E402
     C_PEAK_FIELDS,
     H_PEAK_FIELDS,
@@ -180,39 +187,63 @@ def parse_action(text: str) -> Dict[str, Any]:
 DEFAULT_CACHE = str(Path(__file__).resolve().parent / "prediction_cache.json")
 
 
+class ProfileRejected(ValueError):
+    """A supplied tool is outside the selected profile allowlist.
+
+    Raised before tool create or execute. The request is not run and then hidden.
+    """
+
+    def __init__(self, names: List[str]):
+        self.names = list(names)
+        super().__init__("profile allowlist refuses: " + ",".join(self.names))
+
+
+def schemas_for_names(names: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """Return current production schemas. None keeps the five-tool default order."""
+    if names is None:
+        return [TOOL_SCHEMAS[name] for name in TOOL_SCHEMAS]
+    unknown = [name for name in names if name not in TOOL_SCHEMAS]
+    if unknown:
+        raise KeyError(",".join(unknown))
+    return [TOOL_SCHEMAS[name] for name in names]
+
+
 def load_tools(
     prediction_cache_path: str = DEFAULT_CACHE,
     allow_remote_predict: bool = True,
     h_tolerance: int = 2,
+    tool_names: Optional[List[str]] = None,
+    schemas: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Instantiate all configured matching tools sharing one session manager.
+    """Instantiate matching tools sharing one session manager.
 
-    prediction_cache_path defaults to the recipe's full cache so spectral_match resolves from cache.
-    allow_remote_predict defaults True here (unlike RL rollout) so an eval on an unseen candidate can
-    still fall back to the remote predictor instead of returning ok=False.
+    The default call still builds every production schema and still allows a remote
+    predictor. An explicit name list instantiates only those names.
     """
     from verl.tools.nmr_matching_tools import NmrMatchingSessionManager, NmrMatchingTool
     from verl.tools.schemas import OpenAIFunctionToolSchema
 
+    selected = dict(schemas) if schemas is not None else TOOL_SCHEMAS
+    order = list(tool_names) if tool_names is not None else list(selected)
     manager = NmrMatchingSessionManager(
         prediction_cache_path=prediction_cache_path,
         allow_remote_predict=allow_remote_predict,
         h_tolerance=h_tolerance,
     )
     tools = {}
-    for name, schema_dict in TOOL_SCHEMAS.items():
-        schema = OpenAIFunctionToolSchema.model_validate(schema_dict)
+    for name in order:
+        schema = OpenAIFunctionToolSchema.model_validate(selected[name])
         tools[name] = NmrMatchingTool({"session_manager": manager}, schema)
     return tools
 
 
-def make_messages(case: Dict[str, Any]) -> List[Dict[str, str]]:
+def make_messages(case: Dict[str, Any], system_prompt: Optional[str] = None) -> List[Dict[str, str]]:
     try:
         content = task_to_lossless_text(case)
     except (TaskInputError, TypeError, ValueError) as exc:
         raise annotate_task_error(exc, task_sample_id(case), "make_messages") from exc
     return [
-        {"role": "system", "content": build_system_prompt()},
+        {"role": "system", "content": build_system_prompt() if system_prompt is None else system_prompt},
         {"role": "user", "content": content},
     ]
 
@@ -250,7 +281,7 @@ def load_model_and_tokenizer(model_path: str):
     return tok, model
 
 
-def generate_once(tok, model, messages, max_new_tokens=1024, use_tools=True) -> str:
+def generate_once(tok, model, messages, max_new_tokens=1024, use_tools=True, tool_schemas=None) -> str:
     import torch
     from transformers import StoppingCriteria, StoppingCriteriaList
 
@@ -266,7 +297,7 @@ def generate_once(tok, model, messages, max_new_tokens=1024, use_tools=True) -> 
     # Match training-time prompt: LLaMA-Factory qwen3 template appends the tool schema block to
     # the system message via QWEN_TOOL_PROMPT. HF chat_template only does this when tools= is passed.
     if use_tools:
-        tools_list = [v for v in TOOL_SCHEMAS.values()]
+        tools_list = list(TOOL_SCHEMAS.values()) if tool_schemas is None else list(tool_schemas)
         prompt = tok.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True, tools=tools_list
         )
@@ -290,29 +321,99 @@ def generate_once(tok, model, messages, max_new_tokens=1024, use_tools=True) -> 
     return tok.decode(out[0, prompt_len:], skip_special_tokens=False)
 
 
+def _profile_spec(profile: Optional[str]) -> Optional[Dict[str, Any]]:
+    if profile is None:
+        return None
+    if profile != A0_PROFILE_ID:
+        raise ValueError(f"unknown profile {profile}")
+    return {
+        "names": A0_TOOL_NAMES,
+        "system_prompt": A0_V61_SYSTEM_PROMPT,
+        "tool_schemas": a0_openai_tool_list(),
+        "schema_map": a0_openai_schemas_by_name(),
+    }
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 async def run_agent(
     tok,
     model,
     case: Dict[str, Any],
     max_turns: int = 6,
     tools: Optional[Dict[str, Any]] = None,
+    profile: Optional[str] = None,
+    max_new_tokens: int = 1024,
 ) -> Dict[str, Any]:
-    tools = tools if tools is not None else load_tools()
-    messages = make_messages(case)
+    spec = _profile_spec(profile)
+    if spec is not None and tools is not None:
+        refused = [name for name in tools if name not in spec["names"]]
+        if refused:
+            raise ProfileRejected(refused)
+    if tools is None:
+        if spec is None:
+            tools = load_tools()
+        else:
+            tools = load_tools(
+                allow_remote_predict=False,
+                tool_names=list(spec["names"]),
+                schemas=spec["schema_map"],
+            )
+    messages = make_messages(case, None if spec is None else spec["system_prompt"])
     session_id = f"standalone_{int(time.time()*1000)}"
     transcript: List[Dict[str, Any]] = []
     final_answer = ""
     fail_reason: Optional[str] = None
     evidence_rebuilt = False
     evidence_rebuild_diagnostics: List[str] = []
+    raw_final_text: Optional[str] = None
+    observed_task_sha256: Optional[str] = None
+    messages_sha256: Optional[str] = None
+    tool_schema_sha256: Optional[str] = None
+    boundary_entered = False
+    tool_executions = 0
+    tool_failures = 0
+    started = time.perf_counter()
+
+    def mark_boundary() -> None:
+        nonlocal boundary_entered, observed_task_sha256, messages_sha256, tool_schema_sha256
+        if boundary_entered:
+            return
+        boundary_entered = True
+        user = next(item["content"] for item in messages if item["role"] == "user")
+        observed_task_sha256 = _sha256_text(user)
+        messages_sha256 = _sha256_text(json.dumps(messages, ensure_ascii=False, sort_keys=True))
+        schemas = spec["tool_schemas"] if spec is not None else list(TOOL_SCHEMAS.values())
+        tool_schema_sha256 = _sha256_text(json.dumps(schemas, ensure_ascii=False, sort_keys=True))
 
     for tool in tools.values():
+        mark_boundary()
         await tool.create(instance_id=session_id, create_kwargs={"raw_prompt": messages, "episode_id": session_id})
     try:
         for turn in range(1, max_turns + 1):
-            assistant_text = generate_once(tok, model, messages)
+            mark_boundary()
+            generate_started = time.perf_counter()
+            if spec is None:
+                assistant_text = generate_once(tok, model, messages)
+            else:
+                assistant_text = generate_once(
+                    tok,
+                    model,
+                    messages,
+                    max_new_tokens=max_new_tokens,
+                    tool_schemas=spec["tool_schemas"],
+                )
+            generate_seconds = time.perf_counter() - generate_started
+            raw_final_text = assistant_text
             action = parse_action(assistant_text)
-            row = {"turn": turn, "assistant": assistant_text, "action": action}
+            row = {
+                "turn": turn,
+                "assistant": assistant_text,
+                "action": action,
+                "generate_seconds": generate_seconds,
+            }
             messages.append({"role": "assistant", "content": assistant_text})
             if action["type"] == "answer":
                 transcript.append(row)  # retain the model's raw final turn for audit/debugging
@@ -337,9 +438,14 @@ async def run_agent(
                 fail_reason = f"unknown_tool:{name}"
                 transcript.append(row)
                 break
+            tool_started = time.perf_counter()
             response, reward, metrics = await tools[name].execute(session_id, action.get("arguments") or {})
+            tool_executions += 1
+            if isinstance(metrics, dict) and metrics.get("ok") is False:
+                tool_failures += 1
             row["tool_observation"] = response.text
             row["tool_metrics"] = metrics
+            row["tool_seconds"] = time.perf_counter() - tool_started
             transcript.append(row)
             messages.append({"role": "tool", "name": name, "content": response.text or ""})
     finally:
@@ -355,11 +461,25 @@ async def run_agent(
     return {
         "case_candidate": case.get("candidate_smiles"),
         "answer": final_answer,
+        "raw_final_text": raw_final_text,
+        "reconstructed_answer": final_answer,
         "fail_reason": fail_reason,
         "tool_sequence": [t["action"].get("name", t["action"].get("type")) for t in transcript],
         "transcript": transcript,
         "evidence_rebuilt": evidence_rebuilt,
         "evidence_rebuild_diagnostics": evidence_rebuild_diagnostics,
+        "observed_task_sha256": observed_task_sha256,
+        "messages_sha256": messages_sha256,
+        "tool_schema_sha256": tool_schema_sha256,
+        "boundary_entered": boundary_entered,
+        "profile": profile,
+        "tool_executions": tool_executions,
+        "tool_failures": tool_failures,
+        "elapsed_seconds": time.perf_counter() - started,
+        "generated_tokens": None,
+        "tool_cache_hits": None,
+        "tool_network_calls": None,
+        "predictor_requests": None,
     }
 
 
