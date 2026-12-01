@@ -198,6 +198,10 @@ class ProfileRejected(ValueError):
         super().__init__("profile allowlist refuses: " + ",".join(self.names))
 
 
+class UnclassifiedExecution(Exception):
+    """An execution failure that must be logged and must not become a score."""
+
+
 def schemas_for_names(names: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """Return current production schemas. None keeps the five-tool default order."""
     if names is None:
@@ -338,6 +342,22 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _classify_execution_exception(stage: str, name: Optional[str], exc: Exception) -> Tuple[str, str, bool]:
+    """Classify a create, execute, or generate exception without turning it into an answer."""
+    if isinstance(exc, UnclassifiedExecution):
+        return "unclassified", stage, False
+    if isinstance(exc, TimeoutError):
+        return "timeout", stage, True
+    label = type(exc).__name__
+    if stage == "tool_create":
+        return f"tool_create:{name}:{label}", stage, True
+    if stage == "tool_execute":
+        return f"tool_execute:{name}:{label}", stage, True
+    if stage == "model_generate":
+        return f"model_generate:{label}", stage, True
+    return "unclassified", stage, False
+
+
 async def run_agent(
     tok,
     model,
@@ -375,6 +395,14 @@ async def run_agent(
     boundary_entered = False
     tool_executions = 0
     tool_failures = 0
+    tool_create_attempts = 0
+    tool_creates = 0
+    tool_execute_attempts = 0
+    attempts: List[Dict[str, Any]] = []
+    created: List[Any] = []
+    classified_failure: Optional[Tuple[str, str, bool]] = None
+    failure_stage: Optional[str] = None
+    classified = True
     started = time.perf_counter()
 
     def mark_boundary() -> None:
@@ -388,75 +416,123 @@ async def run_agent(
         schemas = spec["tool_schemas"] if spec is not None else list(TOOL_SCHEMAS.values())
         tool_schema_sha256 = _sha256_text(json.dumps(schemas, ensure_ascii=False, sort_keys=True))
 
-    for tool in tools.values():
-        mark_boundary()
-        await tool.create(instance_id=session_id, create_kwargs={"raw_prompt": messages, "episode_id": session_id})
     try:
-        for turn in range(1, max_turns + 1):
-            mark_boundary()
-            generate_started = time.perf_counter()
-            if spec is None:
-                assistant_text = generate_once(tok, model, messages)
-            else:
-                assistant_text = generate_once(
-                    tok,
-                    model,
-                    messages,
-                    max_new_tokens=max_new_tokens,
-                    tool_schemas=spec["tool_schemas"],
-                )
-            generate_seconds = time.perf_counter() - generate_started
-            raw_final_text = assistant_text
-            action = parse_action(assistant_text)
-            row = {
-                "turn": turn,
-                "assistant": assistant_text,
-                "action": action,
-                "generate_seconds": generate_seconds,
-            }
-            messages.append({"role": "assistant", "content": assistant_text})
-            if action["type"] == "answer":
-                transcript.append(row)  # retain the model's raw final turn for audit/debugging
-                raw_answer = action.get("answer", "")
-                if not raw_answer:
-                    fail_reason = "empty_answer"
-                    break
-                try:
-                    final_answer, evidence_rebuild_diagnostics = reconstruct_model_final_turn(
-                        raw_answer, transcript
-                    )
-                    evidence_rebuilt = True
-                except EvidenceReconstructionError as exc:
-                    fail_reason = f"evidence_rebuild:{exc.code}"
-                break
-            if action["type"] != "tool":
-                fail_reason = "unparseable_action" if action["type"] == "none" else action["type"]
-                transcript.append(row)
-                break
-            name = action.get("name")
-            if name not in tools:
-                fail_reason = f"unknown_tool:{name}"
-                transcript.append(row)
-                break
-            tool_started = time.perf_counter()
-            response, reward, metrics = await tools[name].execute(session_id, action.get("arguments") or {})
-            tool_executions += 1
-            if isinstance(metrics, dict) and metrics.get("ok") is False:
-                tool_failures += 1
-            row["tool_observation"] = response.text
-            row["tool_metrics"] = metrics
-            row["tool_seconds"] = time.perf_counter() - tool_started
-            transcript.append(row)
-            messages.append({"role": "tool", "name": name, "content": response.text or ""})
-    finally:
+        create_failed = False
         for tool in tools.values():
+            mark_boundary()
+            name = getattr(tool, "name", None)
+            tool_create_attempts += 1
+            attempts.append({"stage": "tool_create", "name": name, "started": True})
+            try:
+                await tool.create(
+                    instance_id=session_id,
+                    create_kwargs={"raw_prompt": messages, "episode_id": session_id},
+                )
+            except Exception as exc:
+                reason, stage, is_classified = _classify_execution_exception("tool_create", name, exc)
+                attempts[-1]["outcome"] = type(exc).__name__
+                classified_failure = (reason, stage, is_classified)
+                create_failed = True
+                break
+            created.append(tool)
+            tool_creates += 1
+            attempts[-1]["outcome"] = "created"
+        if not create_failed:
+            for turn in range(1, max_turns + 1):
+                mark_boundary()
+                generate_started = time.perf_counter()
+                attempts.append({"stage": "model_generate", "turn": turn, "started": True})
+                try:
+                    if spec is None:
+                        assistant_text = generate_once(tok, model, messages)
+                    else:
+                        assistant_text = generate_once(
+                            tok,
+                            model,
+                            messages,
+                            max_new_tokens=max_new_tokens,
+                            tool_schemas=spec["tool_schemas"],
+                        )
+                except Exception as exc:
+                    reason, stage, is_classified = _classify_execution_exception("model_generate", None, exc)
+                    attempts[-1]["outcome"] = type(exc).__name__
+                    transcript.append({
+                        "turn": turn,
+                        "stage": "model_generate",
+                        "started": True,
+                        "outcome": type(exc).__name__,
+                        "action": {"type": "generate_exception"},
+                    })
+                    classified_failure = (reason, stage, is_classified)
+                    break
+                attempts[-1]["outcome"] = "returned"
+                generate_seconds = time.perf_counter() - generate_started
+                raw_final_text = assistant_text
+                action = parse_action(assistant_text)
+                row = {
+                    "turn": turn,
+                    "assistant": assistant_text,
+                    "action": action,
+                    "generate_seconds": generate_seconds,
+                }
+                messages.append({"role": "assistant", "content": assistant_text})
+                if action["type"] == "answer":
+                    transcript.append(row)  # retain the model's raw final turn for audit/debugging
+                    raw_answer = action.get("answer", "")
+                    if not raw_answer:
+                        fail_reason = "empty_answer"
+                        break
+                    try:
+                        final_answer, evidence_rebuild_diagnostics = reconstruct_model_final_turn(
+                            raw_answer, transcript
+                        )
+                        evidence_rebuilt = True
+                    except EvidenceReconstructionError as exc:
+                        fail_reason = f"evidence_rebuild:{exc.code}"
+                    break
+                if action["type"] != "tool":
+                    fail_reason = "unparseable_action" if action["type"] == "none" else action["type"]
+                    transcript.append(row)
+                    break
+                name = action.get("name")
+                if name not in tools:
+                    fail_reason = f"unknown_tool:{name}"
+                    transcript.append(row)
+                    break
+                tool_started = time.perf_counter()
+                tool_execute_attempts += 1
+                attempts.append({"stage": "tool_execute", "name": name, "started": True})
+                try:
+                    response, reward, metrics = await tools[name].execute(session_id, action.get("arguments") or {})
+                except Exception as exc:
+                    reason, stage, is_classified = _classify_execution_exception("tool_execute", name, exc)
+                    attempts[-1]["outcome"] = type(exc).__name__
+                    row["tool_attempt"] = attempts[-1]
+                    row["tool_seconds"] = time.perf_counter() - tool_started
+                    transcript.append(row)
+                    classified_failure = (reason, stage, is_classified)
+                    break
+                tool_executions += 1
+                attempts[-1]["outcome"] = "returned"
+                if isinstance(metrics, dict) and metrics.get("ok") is False:
+                    tool_failures += 1
+                row["tool_observation"] = response.text
+                row["tool_metrics"] = metrics
+                row["tool_seconds"] = time.perf_counter() - tool_started
+                transcript.append(row)
+                messages.append({"role": "tool", "name": name, "content": response.text or ""})
+    finally:
+        for tool in created:
             try:
                 await tool.release(session_id)
             except Exception:
                 pass
 
-    if not final_answer and fail_reason is None:
+    if classified_failure is not None:
+        fail_reason, failure_stage, classified = classified_failure
+    elif not final_answer and fail_reason is None:
         fail_reason = "max_turns"
+        failure_stage = "max_turns"
 
     return {
         "case_candidate": case.get("candidate_smiles"),
@@ -475,6 +551,12 @@ async def run_agent(
         "profile": profile,
         "tool_executions": tool_executions,
         "tool_failures": tool_failures,
+        "tool_create_attempts": tool_create_attempts,
+        "tool_creates": tool_creates,
+        "tool_execute_attempts": tool_execute_attempts,
+        "attempts": attempts,
+        "failure_stage": failure_stage,
+        "classified": classified,
         "elapsed_seconds": time.perf_counter() - started,
         "generated_tokens": None,
         "tool_cache_hits": None,
