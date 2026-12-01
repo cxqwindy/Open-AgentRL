@@ -202,6 +202,19 @@ class UnclassifiedExecution(Exception):
     """An execution failure that must be logged and must not become a score."""
 
 
+class ExecutionIntegrityError(Exception):
+    """Task input or profile/configuration failure after cleanup.
+
+    The original exception is preserved. This is not a model answer and must
+    not be published as a primary score.
+    """
+
+    def __init__(self, original: BaseException, context: Dict[str, Any]):
+        self.original = original
+        self.context = context
+        super().__init__(f"{type(original).__name__}: {original}")
+
+
 def schemas_for_names(names: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """Return current production schemas. None keeps the five-tool default order."""
     if names is None:
@@ -342,19 +355,60 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _is_integrity_exception(exc: BaseException) -> bool:
+    """Input and configuration failures. These are not model results."""
+    return isinstance(exc, (TaskInputError, ProfileRejected))
+
+
+def _integrity_escape(
+    exc: BaseException,
+    *,
+    stage: str,
+    name: Optional[str],
+    attempts: List[Dict[str, Any]],
+    raw_final_text: Optional[str],
+    transcript: List[Dict[str, Any]],
+    started: float,
+) -> ExecutionIntegrityError:
+    return ExecutionIntegrityError(exc, {
+        "stage": stage,
+        "name": name,
+        "attempts": list(attempts),
+        "raw_final_text": raw_final_text,
+        "transcript": list(transcript),
+        "elapsed_seconds": time.perf_counter() - started,
+        "exception_type": type(exc).__name__,
+    })
+
+
 def _classify_execution_exception(stage: str, name: Optional[str], exc: Exception) -> Tuple[str, str, bool]:
-    """Classify a create, execute, or generate exception without turning it into an answer."""
-    if isinstance(exc, UnclassifiedExecution):
-        return "unclassified", stage, False
+    """Separate integrity faults, named execution failures, and unknown exceptions.
+
+    The order is the classification basis:
+    - TaskInputError and ProfileRejected are damaged task data or an explicit
+      profile/tool configuration refusal. Callers re-raise them after recording
+      the attempt and releasing created tools. They are not scored.
+    - TimeoutError is the explicit time budget. It remains a retained model
+      failure and is not used to disguise an integrity fault.
+    - An exception whose type is exactly RuntimeError is the named execution
+      failure covered by the existing CPU fixtures. It remains a retained
+      invalid model row. Subclasses are not given that meaning automatically.
+    - Any other Exception, including ValueError, stays unclassified. Raising
+      inside create, execute, or generate is not enough to make it scoreable.
+      Illegal tool requests written by the model are handled by the action
+      parser, so they stay distinct from damaged task data or service config.
+    """
+    if _is_integrity_exception(exc):
+        return "integrity", stage, False
     if isinstance(exc, TimeoutError):
         return "timeout", stage, True
-    label = type(exc).__name__
-    if stage == "tool_create":
-        return f"tool_create:{name}:{label}", stage, True
-    if stage == "tool_execute":
-        return f"tool_execute:{name}:{label}", stage, True
-    if stage == "model_generate":
-        return f"model_generate:{label}", stage, True
+    if type(exc) is RuntimeError:
+        if stage == "tool_create":
+            return f"tool_create:{name}:RuntimeError", stage, True
+        if stage == "tool_execute":
+            return f"tool_execute:{name}:RuntimeError", stage, True
+        if stage == "model_generate":
+            return "model_generate:RuntimeError", stage, True
     return "unclassified", stage, False
 
 
@@ -429,8 +483,18 @@ async def run_agent(
                     create_kwargs={"raw_prompt": messages, "episode_id": session_id},
                 )
             except Exception as exc:
-                reason, stage, is_classified = _classify_execution_exception("tool_create", name, exc)
                 attempts[-1]["outcome"] = type(exc).__name__
+                if _is_integrity_exception(exc):
+                    raise _integrity_escape(
+                        exc,
+                        stage="tool_create",
+                        name=name,
+                        attempts=attempts,
+                        raw_final_text=raw_final_text,
+                        transcript=transcript,
+                        started=started,
+                    ) from exc
+                reason, stage, is_classified = _classify_execution_exception("tool_create", name, exc)
                 classified_failure = (reason, stage, is_classified)
                 create_failed = True
                 break
@@ -454,8 +518,18 @@ async def run_agent(
                             tool_schemas=spec["tool_schemas"],
                         )
                 except Exception as exc:
-                    reason, stage, is_classified = _classify_execution_exception("model_generate", None, exc)
                     attempts[-1]["outcome"] = type(exc).__name__
+                    if _is_integrity_exception(exc):
+                        raise _integrity_escape(
+                            exc,
+                            stage="model_generate",
+                            name=None,
+                            attempts=attempts,
+                            raw_final_text=raw_final_text,
+                            transcript=transcript,
+                            started=started,
+                        ) from exc
+                    reason, stage, is_classified = _classify_execution_exception("model_generate", None, exc)
                     transcript.append({
                         "turn": turn,
                         "stage": "model_generate",
@@ -505,8 +579,18 @@ async def run_agent(
                 try:
                     response, reward, metrics = await tools[name].execute(session_id, action.get("arguments") or {})
                 except Exception as exc:
-                    reason, stage, is_classified = _classify_execution_exception("tool_execute", name, exc)
                     attempts[-1]["outcome"] = type(exc).__name__
+                    if _is_integrity_exception(exc):
+                        raise _integrity_escape(
+                            exc,
+                            stage="tool_execute",
+                            name=name,
+                            attempts=attempts,
+                            raw_final_text=raw_final_text,
+                            transcript=transcript,
+                            started=started,
+                        ) from exc
+                    reason, stage, is_classified = _classify_execution_exception("tool_execute", name, exc)
                     row["tool_attempt"] = attempts[-1]
                     row["tool_seconds"] = time.perf_counter() - tool_started
                     transcript.append(row)
